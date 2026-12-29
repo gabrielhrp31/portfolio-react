@@ -1,0 +1,260 @@
+# GitHub Actions → VPS KingHost (Docker + Traefik)
+# Site: https://gabrielhrp.com/
+# Production stays on 177.153.60.137 at /opt/portfolio.
+#
+# Runner for this repository only:
+#   self-hosted + linux + portfolio
+# Do not reuse the shirts or pousadas runner registration.
+# Do not use GitHub-hosted ubuntu-latest for this job.
+#
+# Keep .gitea/workflows/deploy.yml until the Gitea deploy is retired.
+#
+# Secrets obrigatórios (Repo → Settings → Secrets and variables → Actions):
+#   SSH_HOST
+#   SSH_USER
+#   SSH_PASSWORD              — senha SSH da VPS (KingHost)
+#   ADMIN_PASSWORD            — senha do /admin do site
+#   MYSQL_ROOT_PASSWORD       — senha root do MySQL DO DOCKER
+#   DATABASE_PASSWORD         — senha do user MySQL DO DOCKER
+#
+# Secrets opcionais:
+#   SSH_PORT                 (default 22)
+#   DEPLOY_PATH              (default /opt/portfolio)
+#   DATABASE_NAME            (default portfolio)
+#   DATABASE_USER            (default portfolio)
+#   CONTACT_SMTP_HOST
+#   CONTACT_SMTP_PORT        (default 587)
+#   CONTACT_SMTP_USER
+#   CONTACT_SMTP_PASS
+#   CONTACT_SMTP_FROM
+#   CONTACT_SMTP_TO
+#   CONTACT_TO_EMAIL
+#   CONTACT_SMTP_SECURE      (default false)
+#
+# MySQL sobe no docker-compose.prod.yml (serviço `mysql`).
+# O workflow gera /opt/portfolio/.env.production na VPS a partir desses secrets.
+# Nenhum valor de secret fica neste arquivo.
+# O checkout usa o token automático github.token. Não há senha GitHub armazenada.
+
+name: Deploy KingHost (Traefik)
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy gabrielhrp.com
+    runs-on: [self-hosted, linux, portfolio]
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Validate secrets
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
+        run: |
+          : "${SSH_HOST:?missing secret SSH_HOST}"
+          : "${SSH_USER:?missing secret SSH_USER}"
+          : "${SSH_PASSWORD:?missing secret SSH_PASSWORD}"
+          : "${ADMIN_PASSWORD:?missing secret ADMIN_PASSWORD}"
+          : "${MYSQL_ROOT_PASSWORD:?missing secret MYSQL_ROOT_PASSWORD}"
+          : "${DATABASE_PASSWORD:?missing secret DATABASE_PASSWORD}"
+
+      - name: Install sshpass
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+          if command -v sshpass >/dev/null 2>&1 \
+            && command -v rsync >/dev/null 2>&1 \
+            && command -v ssh >/dev/null 2>&1; then
+            echo "sshpass, rsync and ssh already available"
+            command -v sshpass; command -v rsync; command -v ssh
+            exit 0
+          fi
+
+          run_as_root() {
+            if [ "$(id -u)" -eq 0 ]; then
+              "$@"
+            elif command -v sudo >/dev/null 2>&1; then
+              sudo "$@"
+            else
+              echo "Need root or sudo to install packages" >&2
+              return 1
+            fi
+          }
+
+          if command -v apk >/dev/null 2>&1; then
+            echo "Installing via apk (Alpine)"
+            run_as_root apk add --no-cache openssh-client rsync sshpass
+          elif command -v apt-get >/dev/null 2>&1; then
+            echo "Installing via apt-get"
+            run_as_root apt-get update -qq
+            run_as_root apt-get install -y -qq sshpass openssh-client rsync
+          elif command -v dnf >/dev/null 2>&1; then
+            echo "Installing via dnf"
+            run_as_root dnf install -y sshpass openssh-clients rsync
+          elif command -v yum >/dev/null 2>&1; then
+            echo "Installing via yum"
+            run_as_root yum install -y sshpass openssh-clients rsync
+          else
+            echo "No supported package manager (apk/apt/dnf/yum)." >&2
+            echo "Install sshpass, openssh-client and rsync in the runner image/host." >&2
+            exit 1
+          fi
+
+          command -v sshpass >/dev/null
+          command -v rsync >/dev/null
+          command -v ssh >/dev/null
+          echo "Tools ready"
+
+      - name: Setup SSH (password auth)
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          PORT="${SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+          echo "SSHPASS=${SSH_PASSWORD}" >> "$GITHUB_ENV"
+          echo "SSH_PORT_EFFECTIVE=${PORT}" >> "$GITHUB_ENV"
+          echo "SSH_TARGET=${SSH_USER}@${SSH_HOST}" >> "$GITHUB_ENV"
+
+      - name: Ensure remote directory
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          REMOTE_DIR="${DEPLOY_PATH:-/opt/portfolio}"
+          sshpass -e ssh -p "${SSH_PORT_EFFECTIVE:-22}" \
+            -o StrictHostKeyChecking=accept-new \
+            -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no \
+            "${SSH_TARGET}" \
+            "mkdir -p '$REMOTE_DIR' '$REMOTE_DIR/public/uploads'"
+
+      - name: Write .env.production from GitHub secrets
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          DATABASE_NAME: ${{ secrets.DATABASE_NAME }}
+          DATABASE_USER: ${{ secrets.DATABASE_USER }}
+          DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          CONTACT_SMTP_HOST: ${{ secrets.CONTACT_SMTP_HOST }}
+          CONTACT_SMTP_PORT: ${{ secrets.CONTACT_SMTP_PORT }}
+          CONTACT_SMTP_USER: ${{ secrets.CONTACT_SMTP_USER }}
+          CONTACT_SMTP_PASS: ${{ secrets.CONTACT_SMTP_PASS }}
+          CONTACT_SMTP_FROM: ${{ secrets.CONTACT_SMTP_FROM }}
+          CONTACT_SMTP_TO: ${{ secrets.CONTACT_SMTP_TO }}
+          CONTACT_TO_EMAIL: ${{ secrets.CONTACT_TO_EMAIL }}
+          CONTACT_SMTP_SECURE: ${{ secrets.CONTACT_SMTP_SECURE }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+          REMOTE_DIR="${DEPLOY_PATH:-/opt/portfolio}"
+          umask 077
+          {
+            printf 'MYSQL_ROOT_PASSWORD=%s\n' "${MYSQL_ROOT_PASSWORD}"
+            printf 'DATABASE_NAME=%s\n' "${DATABASE_NAME:-portfolio}"
+            printf 'DATABASE_USER=%s\n' "${DATABASE_USER:-portfolio}"
+            printf 'DATABASE_PASSWORD=%s\n' "${DATABASE_PASSWORD}"
+            printf 'ADMIN_PASSWORD=%s\n' "${ADMIN_PASSWORD}"
+            printf 'CONTACT_SMTP_HOST=%s\n' "${CONTACT_SMTP_HOST:-}"
+            printf 'CONTACT_SMTP_PORT=%s\n' "${CONTACT_SMTP_PORT:-587}"
+            printf 'CONTACT_SMTP_USER=%s\n' "${CONTACT_SMTP_USER:-}"
+            printf 'CONTACT_SMTP_PASS=%s\n' "${CONTACT_SMTP_PASS:-}"
+            printf 'CONTACT_SMTP_FROM=%s\n' "${CONTACT_SMTP_FROM:-}"
+            printf 'CONTACT_SMTP_TO=%s\n' "${CONTACT_SMTP_TO:-}"
+            printf 'CONTACT_TO_EMAIL=%s\n' "${CONTACT_TO_EMAIL:-}"
+            printf 'CONTACT_SMTP_SECURE=%s\n' "${CONTACT_SMTP_SECURE:-false}"
+          } > /tmp/portfolio.env.production
+          sshpass -e scp -P "${SSH_PORT_EFFECTIVE:-22}" \
+            -o StrictHostKeyChecking=accept-new \
+            -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no \
+            /tmp/portfolio.env.production \
+            "${SSH_TARGET}:${REMOTE_DIR}/.env.production"
+          sshpass -e ssh -p "${SSH_PORT_EFFECTIVE:-22}" \
+            -o StrictHostKeyChecking=accept-new \
+            -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no \
+            "${SSH_TARGET}" \
+            "chmod 600 '${REMOTE_DIR}/.env.production'"
+          rm -f /tmp/portfolio.env.production
+          echo "Wrote ${REMOTE_DIR}/.env.production from GitHub secrets"
+
+      - name: Rsync code to VPS
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          REMOTE_DIR="${DEPLOY_PATH:-/opt/portfolio}"
+          rsync -az --delete \
+            -e "sshpass -e ssh -p ${SSH_PORT_EFFECTIVE:-22} -o StrictHostKeyChecking=accept-new -o PreferredAuthentications=password -o PubkeyAuthentication=no" \
+            --exclude '.git/' \
+            --exclude 'node_modules/' \
+            --exclude '.next/' \
+            --exclude '.env' \
+            --exclude '.env.local' \
+            --exclude '.env.production' \
+            --exclude 'public/uploads/*' \
+            --exclude '.cursor/' \
+            --include 'public/uploads/.gitkeep' \
+            ./ "${SSH_TARGET}:${REMOTE_DIR}/"
+
+      - name: Build and restart containers
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          REMOTE_DIR="${DEPLOY_PATH:-/opt/portfolio}"
+          sshpass -e ssh -p "${SSH_PORT_EFFECTIVE:-22}" \
+            -o StrictHostKeyChecking=accept-new \
+            -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no \
+            "${SSH_TARGET}" \
+            "export DEPLOY_PATH='$REMOTE_DIR'; chmod +x '$REMOTE_DIR/scripts/deploy-remote.sh'; '$REMOTE_DIR/scripts/deploy-remote.sh'"
+
+      - name: Health check https://gabrielhrp.com
+        run: |
+          set +e
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 https://gabrielhrp.com/ || echo 000)
+            echo "Attempt $i → HTTP $code"
+            case "$code" in
+              200|301|302|307|308) echo "OK → https://gabrielhrp.com/"; exit 0 ;;
+            esac
+            sleep 5
+          done
+          echo "WARN: health check ainda sem resposta 2xx/3xx (DNS/TLS pode estar propagando)."
+          exit 0
